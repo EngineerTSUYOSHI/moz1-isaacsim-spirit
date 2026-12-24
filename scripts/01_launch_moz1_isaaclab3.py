@@ -93,6 +93,7 @@ def main() -> int:
                 integrator="implicitfast",
                 njmax=500,
                 nconmax=400,
+                use_mujoco_contacts=False,
             ),
             collision_cfg=NewtonCollisionPipelineCfg(),
             num_substeps=2,
