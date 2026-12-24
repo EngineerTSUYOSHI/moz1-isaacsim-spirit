@@ -35,7 +35,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--usd", type=Path, default=default_usd, help="Path to MOZ1.usda")
     parser.add_argument("--steps", type=int, default=120, help="Number of simulation steps to run")
     parser.add_argument(
-        "--physics",
+        "--backend",
         choices=("newton", "ovphysx"),
         default="newton",
         help="Physics backend (default: newton)",
@@ -84,7 +84,7 @@ def main() -> int:
     from isaaclab.utils.configclass import configclass
     from isaaclab.visualizers import VisualizerCfg
 
-    if args.physics == "newton":
+    if args.backend == "newton":
         from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg, NewtonCollisionPipelineCfg
 
         physics_cfg = NewtonCfg(
@@ -145,7 +145,7 @@ def main() -> int:
         default_visualizer_cfg=VisualizerCfg(eye=(2.4, 1.4, 1.8), lookat=(0.0, 0.0, 0.9)),
     )
 
-    print(f"🤖 Moz1 を Isaac Lab 3.0 ({args.physics}) で読み込み中: {args.usd}")
+    print(f"🤖 Moz1 を Isaac Lab 3.0 ({args.backend}) で読み込み中: {args.usd}")
     with launch_simulation(sim_cfg, args):
         sim = SimulationContext(sim_cfg)
         scene = InteractiveScene(Moz1SceneCfg(num_envs=1, env_spacing=2.5))
