@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv*/
+venv/
+
+# External cloned repos & downloaded checkpoints
+external/
+checkpoints/
+outputs/
+
+# Snapshots & logs
+*.png
+*.jpg
+*.npy
+*.log
