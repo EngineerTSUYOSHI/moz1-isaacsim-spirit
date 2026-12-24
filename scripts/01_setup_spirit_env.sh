@@ -17,7 +17,11 @@ fi
 
 echo "[1/4] Python 仮想環境を作成: ${VENV_DIR}"
 if [ ! -d "${VENV_DIR}" ]; then
-    python3 -m venv "${VENV_DIR}"
+    if command -v uv >/dev/null 2>&1; then
+        uv venv "${VENV_DIR}" --seed
+    else
+        python3 -m venv "${VENV_DIR}"
+    fi
 fi
 # shellcheck disable=SC1091
 source "${VENV_DIR}/bin/activate"
