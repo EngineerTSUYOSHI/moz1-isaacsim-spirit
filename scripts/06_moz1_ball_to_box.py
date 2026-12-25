@@ -165,13 +165,14 @@ def solve_arm_dls_ik_step(
     ee_body_id: int,
     target_ee_pos_w: np.ndarray,
     target_ee_rot_w: np.ndarray | None = None,
+    ee_pos_override_w: np.ndarray | None = None,
     damping: float = 0.08,
     pos_gain: float = 0.70,
     rot_gain: float = 0.35,
     max_dq: float = 0.12,
 ) -> np.ndarray:
     n_j = len(arm_joint_names)
-    ee_pos = body_pos_w[ee_body_id]
+    ee_pos = ee_pos_override_w if ee_pos_override_w is not None else body_pos_w[ee_body_id]
     ee_rot = quat_xyzw_to_rotmat(body_quat_w[ee_body_id])
 
     J_pos = np.zeros((3, n_j), dtype=np.float64)
@@ -244,6 +245,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--chunk-steps", type=int, default=8)
     parser.add_argument("--sim-steps-per-action", type=int, default=3)
     parser.add_argument("--save-cam-dir", type=Path, default=Path("outputs/ball_box_cams"))
+    parser.add_argument(
+        "--arm",
+        choices=("auto", "left", "right"),
+        default="auto",
+        help="Which arm to use in --demo-pick-place (default: auto = closest arm to ball)",
+    )
+    parser.add_argument(
+        "--invert-gripper",
+        action="store_true",
+        help="Invert gripper open/close direction if fingers move opposite",
+    )
     parser.add_argument(
         "--demo-pick-place",
         action="store_true",
@@ -498,6 +510,8 @@ def main() -> int:
         def set_gripper(q_tensor, grip_ids: list[int], openness: float) -> None:
             """openness: 1.0=全開, 0.0=全閉"""
             alpha = float(np.clip(openness, 0.0, 1.0))
+            if args.invert_gripper:
+                alpha = 1.0 - alpha
             for gid in grip_ids:
                 lo, hi = float(limits[gid, 0]), float(limits[gid, 1])
                 if not (math.isfinite(lo) and math.isfinite(hi)) or abs(hi - lo) < 1e-4:
@@ -507,6 +521,19 @@ def main() -> int:
         left_ee_id = body_name_to_id.get("left07", 0)
         right_ee_id = body_name_to_id.get("right07", 0)
         torso_id = body_name_to_id.get("waist03", body_name_to_id.get("body06", 0))
+
+        # 指先リンク (narrow3_Link / wide3_Link) があれば、その中点を「ボールを挟む点」として使う
+        def find_fingertip_pair(side_ee_id: int, body_pos_arr: np.ndarray) -> list[int]:
+            candidates = [
+                i for i, n in enumerate(body_names)
+                if any(k in n.lower() for k in ("narrow3", "wide3", "narrow4", "wide4"))
+            ]
+            if not candidates:
+                return []
+            ee_p = body_pos_arr[side_ee_id]
+            # この手首に 30cm 以内にある指先リンクだけ抽出
+            near = [i for i in candidates if float(np.linalg.norm(body_pos_arr[i] - ee_p)) < 0.30]
+            return near
 
         joint_meta = extract_revolute_joint_meta(sim.stage, "/World/envs/env_0/MOZ1")
         print(
@@ -535,22 +562,55 @@ def main() -> int:
             sim.step()
             scene.update(sim.get_physics_dt())
 
+        # 左右手首・指先・ボールの現在座標を表示（左右の確認用）
+        init_bpos = _to_torch(robot.data.body_pos_w)[0].detach().cpu().numpy()
+        init_ball = _to_torch(ball.data.root_pos_w)[0].detach().cpu().numpy()
+        left_tip_ids = find_fingertip_pair(left_ee_id, init_bpos)
+        right_tip_ids = find_fingertip_pair(right_ee_id, init_bpos)
+
+        def get_grasp_point_w(body_pos_arr: np.ndarray, ee_id: int, tip_ids: list[int]) -> np.ndarray:
+            if tip_ids:
+                return np.mean(body_pos_arr[tip_ids], axis=0)
+            # 指先リンクが見つからない場合は手首から 12cm 下を仮の把持点とする
+            return body_pos_arr[ee_id] + np.array([0.0, 0.0, -0.12], dtype=np.float64)
+
+        print(f"📍 left07 位置 : {np.round(init_bpos[left_ee_id], 3)} (tip_links={len(left_tip_ids)})")
+        print(f"📍 right07 位置: {np.round(init_bpos[right_ee_id], 3)} (tip_links={len(right_tip_ids)})")
+        print(f"📍 ボール 位置 : {np.round(init_ball, 3)} / 青い箱: {np.round(BOX_CENTER, 3)}")
+
         # ======================================================================
         # モード A: IK 自動デモ（赤いボール → 掴む → 持ち上げる → 青い箱へ落とす）
         # ======================================================================
         if args.demo_pick_place:
-            print("🎯 [IK 自動デモ] 赤いボールを掴んで青い箱へ運びます...")
+            dist_l0 = float(np.linalg.norm(init_bpos[left_ee_id] - init_ball))
+            dist_r0 = float(np.linalg.norm(init_bpos[right_ee_id] - init_ball))
+            if args.arm == "auto":
+                use_left = dist_l0 < dist_r0
+            else:
+                use_left = args.arm == "left"
+
+            active_label = "左手 (left)" if use_left else "右手 (right)"
+            active_arm_names = left_arm_names if use_left else right_arm_names
+            active_arm_ids = left_arm_ids if use_left else right_arm_ids
+            active_grip_ids = left_grip_ids if use_left else right_grip_ids
+            active_ee_id = left_ee_id if use_left else right_ee_id
+            active_tip_ids = left_tip_ids if use_left else right_tip_ids
+
+            print(
+                f"🎯 [IK 自動デモ] {active_label} で赤いボールを掴んで青い箱へ運びます "
+                f"(初期距離: 左={dist_l0 * 100:.1f}cm, 右={dist_r0 * 100:.1f}cm)"
+            )
             _camera_rgb_to_png_b64(head_cam, args.save_cam_dir / "head_start.png")
             print(f"📸 頭部カメラ映像を保存しました: {args.save_cam_dir / 'head_start.png'}")
 
-            # (フェーズ名, ステップ数, 右手目標の計算関数, 右グリッパー開度 1=開/0=閉)
+            # (フェーズ名, ステップ数, 把持点(指先中点)の目標位置, グリッパー開度 1=開/0=閉)
             phases = [
-                ("1. ボールの上へ接近", 90, lambda b: b + np.array([-0.03, 0.0, 0.16]), 1.0),
-                ("2. ボールまで下降", 80, lambda b: b + np.array([-0.02, 0.0, 0.055]), 1.0),
-                ("3. ボールを把持 (閉じる)", 50, lambda b: b + np.array([-0.02, 0.0, 0.055]), 0.0),
-                ("4. ボールを持ち上げ", 80, lambda b: BALL_INIT + np.array([-0.02, 0.0, 0.24]), 0.0),
-                ("5. 青い箱の真上へ運搬", 110, lambda b: BOX_CENTER + np.array([-0.02, 0.0, 0.24]), 0.0),
-                ("6. 箱の中へ解放 (開く)", 80, lambda b: BOX_CENTER + np.array([-0.02, 0.0, 0.18]), 1.0),
+                ("1. ボールの上へ接近", 100, lambda b: b + np.array([0.0, 0.0, 0.14]), 1.0),
+                ("2. ボールの中心まで下降", 90, lambda b: b + np.array([0.0, 0.0, 0.005]), 1.0),
+                ("3. ボールを把持 (閉じる)", 60, lambda b: b + np.array([0.0, 0.0, 0.005]), 0.0),
+                ("4. ボールを持ち上げ", 90, lambda b: BALL_INIT + np.array([0.0, 0.0, 0.22]), 0.0),
+                ("5. 青い箱の真上へ運搬", 120, lambda b: BOX_CENTER + np.array([0.0, 0.0, 0.22]), 0.0),
+                ("6. 箱の中へ解放 (開く)", 80, lambda b: BOX_CENTER + np.array([0.0, 0.0, 0.16]), 1.0),
             ]
 
             for phase_name, n_steps, goal_fn, grip_open in phases:
@@ -563,20 +623,22 @@ def main() -> int:
                     cur_q = _to_torch(robot.data.joint_pos)[0].detach().cpu().numpy()
                     b_pos_now = _to_torch(ball.data.root_pos_w)[0].detach().cpu().numpy()
 
+                    grasp_pt = get_grasp_point_w(cur_pos, active_ee_id, active_tip_ids)
                     goal_pos = goal_fn(b_pos_now)
-                    dq_r = solve_arm_dls_ik_step(
-                        arm_joint_names=right_arm_names,
+                    dq = solve_arm_dls_ik_step(
+                        arm_joint_names=active_arm_names,
                         joint_meta=joint_meta,
                         body_name_to_id=body_name_to_id,
                         body_pos_w=cur_pos,
                         body_quat_w=cur_quat,
-                        ee_body_id=right_ee_id,
+                        ee_body_id=active_ee_id,
+                        ee_pos_override_w=grasp_pt,
                         target_ee_pos_w=goal_pos,
                         target_ee_rot_w=None,
                     )
-                    for col, jid in enumerate(right_arm_ids):
-                        q_target[0, jid] = float(cur_q[jid] + dq_r[col])
-                    set_gripper(q_target, right_grip_ids, grip_open)
+                    for col, jid in enumerate(active_arm_ids):
+                        q_target[0, jid] = float(cur_q[jid] + dq[col])
+                    set_gripper(q_target, active_grip_ids, grip_open)
 
                     robot.set_joint_position_target(q_target)
                     scene.write_data_to_sim()
@@ -584,10 +646,11 @@ def main() -> int:
                     scene.update(sim.get_physics_dt())
 
                 b_end = _to_torch(ball.data.root_pos_w)[0].detach().cpu().numpy()
-                r_end = _to_torch(robot.data.body_pos_w)[0].detach().cpu().numpy()[right_ee_id]
+                cur_end = _to_torch(robot.data.body_pos_w)[0].detach().cpu().numpy()
+                g_end = get_grasp_point_w(cur_end, active_ee_id, active_tip_ids)
                 print(
-                    f"     左手/右手→ボール距離={np.linalg.norm(b_end - r_end) * 100:.1f}cm, "
-                    f"ボール→箱距離={np.linalg.norm(b_end[:2] - BOX_CENTER[:2]) * 100:.1f}cm",
+                    f"     {active_label}指先→ボール={np.linalg.norm(b_end - g_end) * 100:.1f}cm, "
+                    f"ボール→箱={np.linalg.norm(b_end[:2] - BOX_CENTER[:2]) * 100:.1f}cm",
                     flush=True,
                 )
 
