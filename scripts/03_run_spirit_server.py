@@ -27,10 +27,12 @@ from PIL import Image
 
 def build_handler(executor):
     cfg = executor.policy.config
+    obs_cfg = getattr(cfg, "observation_config", None) or {}
     meta = {
         "status": "ok",
         "state_dim": int(cfg.state_dim),
         "action_dim": int(cfg.action_dim),
+        "delta_space": obs_cfg.get("delta_space", "relative"),
         "image_sizes": {k: list(v) for k, v in cfg.image_sizes.items()},
     }
 

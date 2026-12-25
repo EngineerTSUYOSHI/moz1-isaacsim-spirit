@@ -374,14 +374,14 @@ def main() -> int:
             init_state=RigidObjectCfg.InitialStateCfg(pos=(0.52, -0.10, 0.78)),
         )
 
-        # 頭部カメラ（Moz1 の目の位置から机とコップを見下ろす）
+        # 頭部視点カメラ（Moz1 の頭の位置から机と赤いコップを確実に見下ろす）
         head_camera = CameraCfg(
-            prim_path="{ENV_REGEX_NS}/MOZ1/head23/head_camera/spirit_head_cam",
-            spawn=PinholeCameraCfg(focal_length=16.0, horizontal_aperture=20.955),
+            prim_path="{ENV_REGEX_NS}/HeadViewCamera",
+            spawn=PinholeCameraCfg(focal_length=12.0, horizontal_aperture=20.955),
             offset=CameraCfg.OffsetCfg(
-                pos=(0.08, 0.0, 0.02),
-                rot=(0.612, -0.354, 0.354, -0.612),
-                convention="ros",
+                pos=(0.12, 0.0, 1.50),
+                rot=(0.0, 0.4226, 0.0, 0.9063),  # +50deg pitch downward (world XYZW)
+                convention="world",
             ),
             data_types=["rgb"],
             width=320,
@@ -483,8 +483,20 @@ def main() -> int:
             f"extracted_joints={len(joint_meta)}, ee=(left07:{left_ee_id}, right07:{right_ee_id})"
         )
 
-        # 少し物理を安定させる
+        # 頭部カメラを確実に机の上の赤いコップへ向ける
+        try:
+            eyes = torch.tensor([[0.12, 0.0, 1.50]], device=sim.device, dtype=torch.float32)
+            targets = torch.tensor([[0.55, 0.0, 0.78]], device=sim.device, dtype=torch.float32)
+            head_cam.set_world_poses_from_view(eyes, targets)
+        except Exception as exc:
+            print(f"⚠️ set_world_poses_from_view スキップ（OffsetCfg を使用）: {exc}")
+
+        # 少し物理を安定させる＋顔を少し下に向ける
+        q_init = _to_torch(robot.data.joint_pos).clone()
+        if "head_joint2" in joint_name_to_id:
+            q_init[0, joint_name_to_id["head_joint2"]] = 0.45
         for _ in range(20):
+            robot.set_joint_position_target(q_init)
             scene.write_data_to_sim()
             sim.step()
             scene.update(sim.get_physics_dt())
@@ -539,8 +551,52 @@ def main() -> int:
         # モード B: Spirit v1.8 連携モード（実カメラ映像 → AI 推論 → IK で両腕制御）
         # ======================================================================
         assert meta is not None
+        delta_space = meta.get("delta_space", "relative")
         q_target = _to_torch(robot.data.joint_pos).clone()
-        print(f"▶️ Spirit v1.8 × 実カメラ × IK ループ開始 ({args.cycles} サイクル, task='{args.task}')")
+
+        # スタート前に両手を机の上（ホーム構え）へ移動させてから AI に引き継ぐ
+        print("🙌 両手を机の上のホーム構えに移動中...")
+        left_ready = np.array([0.40, 0.22, 0.90], dtype=np.float64)
+        right_ready = np.array([0.40, -0.22, 0.90], dtype=np.float64)
+        for _ in range(70):
+            if not sim.is_running():
+                break
+            cur_pos = _to_torch(robot.data.body_pos_w)[0].detach().cpu().numpy()
+            cur_quat = _to_torch(robot.data.body_quat_w)[0].detach().cpu().numpy()
+            cur_q = _to_torch(robot.data.joint_pos)[0].detach().cpu().numpy()
+            dq_l = solve_arm_dls_ik_step(
+                arm_joint_names=left_arm_names,
+                arm_joint_ids=left_arm_ids,
+                joint_meta=joint_meta,
+                body_name_to_id=body_name_to_id,
+                body_pos_w=cur_pos,
+                body_quat_w=cur_quat,
+                ee_body_id=left_ee_id,
+                target_ee_pos_w=left_ready,
+            )
+            dq_r = solve_arm_dls_ik_step(
+                arm_joint_names=right_arm_names,
+                arm_joint_ids=right_arm_ids,
+                joint_meta=joint_meta,
+                body_name_to_id=body_name_to_id,
+                body_pos_w=cur_pos,
+                body_quat_w=cur_quat,
+                ee_body_id=right_ee_id,
+                target_ee_pos_w=right_ready,
+            )
+            for col, jid in enumerate(left_arm_ids):
+                q_target[0, jid] = float(cur_q[jid] + dq_l[col])
+            for col, jid in enumerate(right_arm_ids):
+                q_target[0, jid] = float(cur_q[jid] + dq_r[col])
+            robot.set_joint_position_target(q_target)
+            scene.write_data_to_sim()
+            sim.step()
+            scene.update(sim.get_physics_dt())
+
+        print(
+            f"▶️ Spirit v1.8 × 実カメラ × IK ループ開始 "
+            f"({args.cycles} サイクル, delta_space={delta_space}, task='{args.task}')"
+        )
 
         for cycle in range(args.cycles):
             if not sim.is_running():
@@ -599,13 +655,23 @@ def main() -> int:
             # 4. 返ってきた手先デルタ (20次元) を現在の手先ワールド姿勢に適用し、IK で両腕を動かす
             T_left_ref = T_left.copy()
             T_right_ref = T_right.copy()
+            R_torso = T_torso[:3, :3]
 
             for t in range(n_exec):
                 if not sim.is_running():
                     break
                 act = actions[t]
-                T_left_goal = T_left_ref @ pose6_to_transform(act[0:6])
-                T_right_goal = T_right_ref @ pose6_to_transform(act[7:13])
+                if delta_space == "rotary":
+                    # 胴体フレーム基準の平行移動差分 + 回転差分
+                    left_goal_pos = T_left_ref[:3, 3] + R_torso @ act[0:3]
+                    right_goal_pos = T_right_ref[:3, 3] + R_torso @ act[7:10]
+                    left_goal_rot = R_torso @ rotvec_to_rotmat(act[3:6]) @ R_torso.T @ T_left_ref[:3, :3]
+                    right_goal_rot = R_torso @ rotvec_to_rotmat(act[10:13]) @ R_torso.T @ T_right_ref[:3, :3]
+                else:
+                    T_left_goal = T_left_ref @ pose6_to_transform(act[0:6])
+                    T_right_goal = T_right_ref @ pose6_to_transform(act[7:13])
+                    left_goal_pos, left_goal_rot = T_left_goal[:3, 3], T_left_goal[:3, :3]
+                    right_goal_pos, right_goal_rot = T_right_goal[:3, 3], T_right_goal[:3, :3]
 
                 for _ in range(args.sim_steps_per_action):
                     if not sim.is_running():
@@ -622,8 +688,8 @@ def main() -> int:
                         body_pos_w=cur_pos,
                         body_quat_w=cur_quat,
                         ee_body_id=left_ee_id,
-                        target_ee_pos_w=T_left_goal[:3, 3],
-                        target_ee_rot_w=T_left_goal[:3, :3],
+                        target_ee_pos_w=left_goal_pos,
+                        target_ee_rot_w=left_goal_rot,
                     )
                     dq_r = solve_arm_dls_ik_step(
                         arm_joint_names=right_arm_names,
@@ -633,8 +699,8 @@ def main() -> int:
                         body_pos_w=cur_pos,
                         body_quat_w=cur_quat,
                         ee_body_id=right_ee_id,
-                        target_ee_pos_w=T_right_goal[:3, 3],
-                        target_ee_rot_w=T_right_goal[:3, :3],
+                        target_ee_pos_w=right_goal_pos,
+                        target_ee_rot_w=right_goal_rot,
                     )
                     for col, jid in enumerate(left_arm_ids):
                         q_target[0, jid] = float(cur_q[jid] + dq_l[col])
