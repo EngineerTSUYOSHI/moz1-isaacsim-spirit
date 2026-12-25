@@ -213,15 +213,19 @@ def solve_arm_dls_ik_step(
 # ==============================================================================
 # CLI 引数・シーン定義
 # ==============================================================================
-BOX_CENTER = np.array([0.50, 0.16, 0.72], dtype=np.float64)  # 青い箱の底面中心
-BALL_INIT = np.array([0.50, -0.14, 0.76], dtype=np.float64)  # 赤いボールの初期位置
+def make_tabletop_positions(table_height: float) -> tuple[np.ndarray, np.ndarray]:
+    """机の高さに応じて青い箱の底面中心と赤いボールの初期位置を返す。"""
+    box_center = np.array([0.43, 0.16, table_height], dtype=np.float64)
+    ball_init = np.array([0.43, -0.14, table_height + 0.04], dtype=np.float64)
+    return box_center, ball_init
 
 
-def is_ball_in_box(ball_pos: np.ndarray) -> bool:
-    dx = abs(float(ball_pos[0] - BOX_CENTER[0]))
-    dy = abs(float(ball_pos[1] - BOX_CENTER[1]))
+def is_ball_in_box(ball_pos: np.ndarray, box_center: np.ndarray) -> bool:
+    dx = abs(float(ball_pos[0] - box_center[0]))
+    dy = abs(float(ball_pos[1] - box_center[1]))
     z = float(ball_pos[2])
-    return dx < 0.095 and dy < 0.095 and 0.72 <= z <= 0.85
+    bz = float(box_center[2])
+    return dx < 0.095 and dy < 0.095 and bz <= z <= bz + 0.13
 
 
 def parse_args() -> argparse.Namespace:
@@ -245,6 +249,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--chunk-steps", type=int, default=8)
     parser.add_argument("--sim-steps-per-action", type=int, default=3)
     parser.add_argument("--save-cam-dir", type=Path, default=Path("outputs/ball_box_cams"))
+    parser.add_argument(
+        "--table-height",
+        type=float,
+        default=0.84,
+        help="Table top height in meters (default: 0.84, raised so Moz1 arms reach comfortably)",
+    )
     parser.add_argument(
         "--arm",
         choices=("auto", "left", "right"),
@@ -345,7 +355,9 @@ def main() -> int:
             init_state=RigidObjectCfg.InitialStateCfg(pos=pos),
         )
 
-    bx, by, bz = float(BOX_CENTER[0]), float(BOX_CENTER[1]), float(BOX_CENTER[2])
+    table_h = float(args.table_height)
+    box_center, ball_init = make_tabletop_positions(table_h)
+    bx, by, bz = float(box_center[0]), float(box_center[1]), float(box_center[2])
     bw, bh, bt = 0.22, 0.09, 0.014  # 箱の幅 22cm, 壁高さ 9cm, 壁厚 1.4cm
 
     @configclass
@@ -378,17 +390,17 @@ def main() -> int:
             },
         )
 
-        # 机（天板高さ z = 0.72m）
+        # 机（天板高さ z = table_h、少し手前に寄せて腕が届きやすくする）
         table = RigidObjectCfg(
             prim_path="{ENV_REGEX_NS}/Table",
             spawn=sim_utils.CuboidCfg(
-                size=(0.65, 1.10, 0.72),
+                size=(0.65, 1.10, table_h),
                 rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(kinematic_enabled=True),
                 collision_props=sim_utils.UsdPhysicsCollisionCfg(),
                 mass_props=sim_utils.MassCfg(mass=50.0),
                 visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.74, 0.62, 0.46)),
             ),
-            init_state=RigidObjectCfg.InitialStateCfg(pos=(0.72, 0.0, 0.36)),
+            init_state=RigidObjectCfg.InitialStateCfg(pos=(0.66, 0.0, table_h * 0.5)),
         )
 
         # 赤いボール（直径 7cm、掴みやすいサイズ）
@@ -401,7 +413,7 @@ def main() -> int:
                 mass_props=sim_utils.MassCfg(mass=0.08),
                 visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.90, 0.14, 0.14)),
             ),
-            init_state=RigidObjectCfg.InitialStateCfg(pos=tuple(float(v) for v in BALL_INIT)),
+            init_state=RigidObjectCfg.InitialStateCfg(pos=tuple(float(v) for v in ball_init)),
         )
 
         # 青い箱（底板 + 4枚の壁）
@@ -545,7 +557,7 @@ def main() -> int:
         # 頭部カメラを机（ボールと箱の中央）へ向ける
         try:
             eyes = torch.tensor([[0.12, 0.0, 1.50]], device=sim.device, dtype=torch.float32)
-            targets = torch.tensor([[0.52, 0.0, 0.76]], device=sim.device, dtype=torch.float32)
+            targets = torch.tensor([[0.45, 0.0, table_h + 0.04]], device=sim.device, dtype=torch.float32)
             head_cam.set_world_poses_from_view(eyes, targets)
         except Exception as exc:
             print(f"⚠️ set_world_poses_from_view スキップ: {exc}")
@@ -576,7 +588,7 @@ def main() -> int:
 
         print(f"📍 left07 位置 : {np.round(init_bpos[left_ee_id], 3)} (tip_links={len(left_tip_ids)})")
         print(f"📍 right07 位置: {np.round(init_bpos[right_ee_id], 3)} (tip_links={len(right_tip_ids)})")
-        print(f"📍 ボール 位置 : {np.round(init_ball, 3)} / 青い箱: {np.round(BOX_CENTER, 3)}")
+        print(f"📍 ボール 位置 : {np.round(init_ball, 3)} / 青い箱: {np.round(box_center, 3)} (机高さ={table_h:.2f}m)")
 
         # ======================================================================
         # モード A: IK 自動デモ（赤いボール → 掴む → 持ち上げる → 青い箱へ落とす）
@@ -608,9 +620,9 @@ def main() -> int:
                 ("1. ボールの上へ接近", 100, lambda b: b + np.array([0.0, 0.0, 0.14]), 1.0),
                 ("2. ボールの中心まで下降", 90, lambda b: b + np.array([0.0, 0.0, 0.005]), 1.0),
                 ("3. ボールを把持 (閉じる)", 60, lambda b: b + np.array([0.0, 0.0, 0.005]), 0.0),
-                ("4. ボールを持ち上げ", 90, lambda b: BALL_INIT + np.array([0.0, 0.0, 0.22]), 0.0),
-                ("5. 青い箱の真上へ運搬", 120, lambda b: BOX_CENTER + np.array([0.0, 0.0, 0.22]), 0.0),
-                ("6. 箱の中へ解放 (開く)", 80, lambda b: BOX_CENTER + np.array([0.0, 0.0, 0.16]), 1.0),
+                ("4. ボールを持ち上げ", 90, lambda b: ball_init + np.array([0.0, 0.0, 0.20]), 0.0),
+                ("5. 青い箱の真上へ運搬", 120, lambda b: box_center + np.array([0.0, 0.0, 0.20]), 0.0),
+                ("6. 箱の中へ解放 (開く)", 80, lambda b: box_center + np.array([0.0, 0.0, 0.15]), 1.0),
             ]
 
             for phase_name, n_steps, goal_fn, grip_open in phases:
@@ -650,15 +662,15 @@ def main() -> int:
                 g_end = get_grasp_point_w(cur_end, active_ee_id, active_tip_ids)
                 print(
                     f"     {active_label}指先→ボール={np.linalg.norm(b_end - g_end) * 100:.1f}cm, "
-                    f"ボール→箱={np.linalg.norm(b_end[:2] - BOX_CENTER[:2]) * 100:.1f}cm",
+                    f"ボール→箱={np.linalg.norm(b_end[:2] - box_center[:2]) * 100:.1f}cm",
                     flush=True,
                 )
 
             final_ball = _to_torch(ball.data.root_pos_w)[0].detach().cpu().numpy()
-            if is_ball_in_box(final_ball):
+            if is_ball_in_box(final_ball, box_center):
                 print("🎉 タスク成功！赤いボールが青い箱に入りました！")
             else:
-                print(f"ℹ️ デモ終了（最終ボール位置: {np.round(final_ball, 3)} / 箱中心: {np.round(BOX_CENTER, 3)}）")
+                print(f"ℹ️ デモ終了（最終ボール位置: {np.round(final_ball, 3)} / 箱中心: {np.round(box_center, 3)}）")
             return 0
 
         # ======================================================================
@@ -669,8 +681,8 @@ def main() -> int:
 
         # スタート前に両手を机の上（ホーム構え）へ移動
         print("🙌 両手を机の上のホーム構えに移動中...")
-        left_ready = np.array([0.40, 0.24, 0.90], dtype=np.float64)
-        right_ready = np.array([0.40, -0.22, 0.90], dtype=np.float64)
+        left_ready = np.array([0.38, 0.22, table_h + 0.16], dtype=np.float64)
+        right_ready = np.array([0.38, -0.22, table_h + 0.16], dtype=np.float64)
         for _ in range(70):
             if not sim.is_running():
                 return 0
@@ -814,11 +826,11 @@ def main() -> int:
 
             b_now = _to_torch(ball.data.root_pos_w)[0].detach().cpu().numpy()
             r_now = _to_torch(robot.data.body_pos_w)[0].detach().cpu().numpy()[right_ee_id]
-            in_box = is_ball_in_box(b_now)
+            in_box = is_ball_in_box(b_now, box_center)
             print(
                 f"  [Cycle {cycle + 1:02d}/{args.cycles}] latency={res['latency_ms']}ms | "
                 f"右手→ボール={np.linalg.norm(b_now - r_now) * 100:.1f}cm, "
-                f"ボール→箱={np.linalg.norm(b_now[:2] - BOX_CENTER[:2]) * 100:.1f}cm"
+                f"ボール→箱={np.linalg.norm(b_now[:2] - box_center[:2]) * 100:.1f}cm"
                 + (" 🎉 箱に入った！" if in_box else ""),
                 flush=True,
             )
