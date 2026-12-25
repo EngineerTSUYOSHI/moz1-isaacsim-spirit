@@ -111,6 +111,34 @@ python scripts/03_run_spirit_server.py --port 8000
 
 ---
 
-## 次のステップ（疎通確認ができたら）
-- `scripts/04_run_isaac_moz1_client.py` に IK（逆運動学）を組み込み、AI が出力する 20 次元の手先・胴体目標（`eef_vec`）で Moz1 の両腕とグリッパーを実際に制御する
-- `fiveages-sim/fiveages-env-usds` のキッチン／テーブル環境を読み込んで、コップ等の物体を置いてタスクを試す
+## Step 4: 机と赤いコップ＋実カメラ映像＋IK 制御で動かす（Isaac Lab 3.0 / Newton）
+
+`Learning-about-NVIDIA`（Isaac Lab 3.0）環境では、机と赤いコップを置き、Moz1 の頭部・手首カメラの映像と 20 次元姿勢を Spirit v1.8 に送って、IK（逆運動学）で両腕を制御できます。
+
+### 4-A. まず IK 単体テスト（AI なしでコップに右手を伸ばす）
+```bash
+cd ~/Learning-about-NVIDIA
+uv run python ~/moz1-isaacsim-spirit/scripts/05_moz1_table_cup_ik_spirit.py \
+  --visualizer newton \
+  --test-ik-reach
+```
+
+### 4-B. Spirit v1.8（実カメラ＋IK）連携デモ
+**ターミナル 1（AI サーバー）**：
+```bash
+cd ~/moz1-isaacsim-spirit
+source .venv-spirit/bin/activate
+python scripts/03_run_spirit_server.py --port 8000 --fp32
+```
+
+**ターミナル 2（Moz1 + 机 + コップ + 実カメラ + IK）**：
+```bash
+cd ~/Learning-about-NVIDIA
+uv run python ~/moz1-isaacsim-spirit/scripts/05_moz1_table_cup_ik_spirit.py \
+  --visualizer newton \
+  --server http://127.0.0.1:8000 \
+  --task "pick up the red cup on the table" \
+  --cycles 15
+```
+※ 初回サイクルの頭部・左手首・右手首カメラ画像は `outputs/cams/` に PNG 保存されます。
+
