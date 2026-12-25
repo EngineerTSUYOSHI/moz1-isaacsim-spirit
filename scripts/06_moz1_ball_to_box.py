@@ -384,7 +384,7 @@ def main() -> int:
             prim_path="{ENV_REGEX_NS}/RedBall",
             spawn=sim_utils.SphereCfg(
                 radius=0.035,
-                rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(linear_damping=1.5, angular_damping=2.0),
+                rigid_props=sim_utils.UsdPhysicsRigidBodyCfg(),
                 collision_props=sim_utils.UsdPhysicsCollisionCfg(),
                 mass_props=sim_utils.MassCfg(mass=0.08),
                 visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.90, 0.14, 0.14)),
