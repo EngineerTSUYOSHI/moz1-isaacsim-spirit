@@ -312,11 +312,9 @@ def main() -> int:
     from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg, NewtonCollisionPipelineCfg
     from isaaclab_tasks.utils.presets import MultiBackendRendererCfg
 
-    def _renderer_cfg() -> MultiBackendRendererCfg:
-        cfg = MultiBackendRendererCfg()
-        cfg.newton_renderer.enable_shadows = True
-        cfg.default.enable_shadows = True
-        cfg.ovrtx.enable_shadows = True
+    def _renderer_cfg():
+        cfg = MultiBackendRendererCfg().newton_renderer
+        cfg.enable_shadows = True
         return cfg
 
     @configclass
