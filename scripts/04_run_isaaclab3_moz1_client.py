@@ -58,7 +58,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--task", type=str, default="pick up the cup on the table")
     parser.add_argument("--embodiment", type=str, default="moz1")
     parser.add_argument("--cycles", type=int, default=10, help="Number of AI inference cycles")
-    parser.add_argument("--steps-per-cycle", type=int, default=20, help="Sim steps per AI cycle")
+    parser.add_argument("--steps-per-action", type=int, default=2, help="Sim steps per action step in chunk")
+    parser.add_argument(
+        "--action-scale",
+        type=float,
+        default=3.0,
+        help="Gain applied to Spirit delta outputs so motion is clearly visible in joint space",
+    )
     add_launcher_args(parser)
     return parser.parse_args()
 
@@ -134,8 +140,8 @@ def main() -> int:
             actuators={
                 "all_joints": ImplicitActuatorCfg(
                     joint_names_expr=[".*"],
-                    stiffness=80.0,
-                    damping=10.0,
+                    stiffness=800.0,
+                    damping=80.0,
                 ),
             },
         )
@@ -168,12 +174,22 @@ def main() -> int:
 
         robot = scene["robot"]
         joint_names = list(robot.joint_names)
-        arm_indices = [
-            i
-            for i, n in enumerate(joint_names)
-            if any(k in n.lower() for k in ("left", "right", "arm", "shoulder", "elbow"))
+        name_to_idx = {n: i for i, n in enumerate(joint_names)}
+
+        # Moz1 の 20次元 (左腕6+グリッパ1, 右腕6+グリッパ1, 胴体6) を対応する関節へ割り当て
+        ordered_joint_names = [
+            "left_joint1", "left_joint2", "left_joint3", "left_joint4", "left_joint5", "left_joint6", "left_joint7",
+            "right_joint1", "right_joint2", "right_joint3", "right_joint4", "right_joint5", "right_joint6", "right_joint7",
+            "body_joint1", "body_joint2", "body_joint3", "body_joint4", "body_joint5", "body_joint6",
         ]
-        default_pos = robot.data.default_joint_pos.clone()
+        mapped_pairs = [
+            (action_col, name_to_idx[jname])
+            for action_col, jname in enumerate(ordered_joint_names)
+            if jname in name_to_idx
+        ]
+        print(f"🦾 制御対象の関節数: {len(mapped_pairs)} / {len(joint_names)}")
+
+        current_target = robot.data.joint_pos.clone()
 
         print(f"▶️ Spirit v1.8 連携ループ開始 ({args.cycles} サイクル, task='{args.task}')")
         for cycle in range(args.cycles):
@@ -193,26 +209,38 @@ def main() -> int:
                 },
             )
             actions = np.asarray(res["actions"], dtype=np.float32)
-            print(
-                f"  [Cycle {cycle + 1}/{args.cycles}] "
-                f"latency={res['latency_ms']}ms, actions.shape={actions.shape}, "
-                f"step0_head={np.round(actions[0, :6], 4)}",
-                flush=True,
-            )
+            horizon = actions.shape[0]
+            pos_before = robot.data.joint_pos[0].detach().cpu().numpy()
 
-            # 疎通確認用に AI 出力の先頭成分で腕を小さく動かして反応を可視化
-            target = default_pos.clone()
-            for k, j_idx in enumerate(arm_indices[: min(len(arm_indices), actions.shape[1])]):
-                delta = float(np.clip(actions[0, k], -0.35, 0.35))
-                target[:, j_idx] = default_pos[:, j_idx] + delta
-
-            for _ in range(args.steps_per_cycle):
+            # 返ってきたアクションチャンク (horizon ステップ分) を順番に再生
+            base_target = current_target.clone()
+            for t in range(horizon):
                 if not sim.is_running():
                     break
-                robot.set_joint_position_target(target)
-                scene.write_data_to_sim()
-                sim.step()
-                scene.update(sim.get_physics_dt())
+                step_target = base_target.clone()
+                for action_col, j_idx in mapped_pairs:
+                    if action_col < actions.shape[1]:
+                        delta = float(np.clip(actions[t, action_col] * args.action_scale, -1.2, 1.2))
+                        step_target[:, j_idx] = base_target[:, j_idx] + delta
+
+                for _ in range(args.steps_per_action):
+                    if not sim.is_running():
+                        break
+                    robot.set_joint_position_target(step_target)
+                    scene.write_data_to_sim()
+                    sim.step()
+                    scene.update(sim.get_physics_dt())
+
+            current_target = robot.data.joint_pos.clone()
+            pos_after = current_target[0].detach().cpu().numpy()
+            max_moved = float(np.max(np.abs(pos_after - pos_before))) if len(pos_after) > 0 else 0.0
+            print(
+                f"  [Cycle {cycle + 1}/{args.cycles}] "
+                f"latency={res['latency_ms']}ms, chunk={actions.shape}, "
+                f"action_max={float(np.max(np.abs(actions))):.4f}, "
+                f"joint_moved_rad={max_moved:.4f}",
+                flush=True,
+            )
 
         print("✅ Isaac Lab 3.0 ⇔ Spirit v1.8 連携テスト完了！")
     return 0
