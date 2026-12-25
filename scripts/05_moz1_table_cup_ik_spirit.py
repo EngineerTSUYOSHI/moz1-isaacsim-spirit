@@ -60,10 +60,10 @@ def _to_torch(x):
 
 
 # ==============================================================================
-# 3D 姿勢・回転ヘルパー (依存ゼロ、wxyz クォータニオン規約)
+# 3D 姿勢・回転ヘルパー (依存ゼロ、Isaac Lab 3.0 / Newton の XYZW クォータニオン規約)
 # ==============================================================================
-def quat_wxyz_to_rotmat(q: np.ndarray) -> np.ndarray:
-    w, x, y, z = q / (np.linalg.norm(q) + 1e-12)
+def quat_xyzw_to_rotmat(q: np.ndarray) -> np.ndarray:
+    x, y, z, w = q / (np.linalg.norm(q) + 1e-12)
     return np.array(
         [
             [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
@@ -145,8 +145,8 @@ def extract_revolute_joint_meta(stage, root_prim_prefix: str) -> dict[str, dict]
         local_rot1 = joint.GetLocalRot1Attr().Get()
         if local_rot1 is not None:
             imag = local_rot1.GetImaginary()
-            q1 = np.array([local_rot1.GetReal(), imag[0], imag[1], imag[2]], dtype=np.float64)
-            rot1 = quat_wxyz_to_rotmat(q1)
+            q1 = np.array([imag[0], imag[1], imag[2], local_rot1.GetReal()], dtype=np.float64)
+            rot1 = quat_xyzw_to_rotmat(q1)
         else:
             rot1 = np.eye(3, dtype=np.float64)
 
@@ -179,7 +179,7 @@ def solve_arm_dls_ik_step(
     """7軸アームの幾何ヤコビアンを計算し、Damped Least Squares で 1 ステップ分の関節角増分 dq を返す。"""
     n_j = len(arm_joint_names)
     ee_pos = body_pos_w[ee_body_id]
-    ee_rot = quat_wxyz_to_rotmat(body_quat_w[ee_body_id])
+    ee_rot = quat_xyzw_to_rotmat(body_quat_w[ee_body_id])
 
     J_pos = np.zeros((3, n_j), dtype=np.float64)
     J_rot = np.zeros((3, n_j), dtype=np.float64)
@@ -190,7 +190,7 @@ def solve_arm_dls_ik_step(
             continue
         bid = body_name_to_id[info["child_body"]]
         b_pos = body_pos_w[bid]
-        b_rot = quat_wxyz_to_rotmat(body_quat_w[bid])
+        b_rot = quat_xyzw_to_rotmat(body_quat_w[bid])
         j_pos_w = b_pos + b_rot @ info["pos_in_child"]
         j_axis_w = b_rot @ info["axis_in_child"]
         J_pos[:, col] = np.cross(j_axis_w, ee_pos - j_pos_w)
@@ -573,10 +573,10 @@ def main() -> int:
             root_pos = _to_torch(robot.data.root_pos_w)[0].detach().cpu().numpy()
             root_quat = _to_torch(robot.data.root_quat_w)[0].detach().cpu().numpy()
 
-            T_base = make_transform(root_pos, quat_wxyz_to_rotmat(root_quat))
-            T_torso = make_transform(b_pos[torso_id], quat_wxyz_to_rotmat(b_quat[torso_id]))
-            T_left = make_transform(b_pos[left_ee_id], quat_wxyz_to_rotmat(b_quat[left_ee_id]))
-            T_right = make_transform(b_pos[right_ee_id], quat_wxyz_to_rotmat(b_quat[right_ee_id]))
+            T_base = make_transform(root_pos, quat_xyzw_to_rotmat(root_quat))
+            T_torso = make_transform(b_pos[torso_id], quat_xyzw_to_rotmat(b_quat[torso_id]))
+            T_left = make_transform(b_pos[left_ee_id], quat_xyzw_to_rotmat(b_quat[left_ee_id]))
+            T_right = make_transform(b_pos[right_ee_id], quat_xyzw_to_rotmat(b_quat[right_ee_id]))
 
             state_vec = np.zeros(int(meta["state_dim"]), dtype=np.float32)
             state_vec[0:6] = transform_to_pose6(invert_transform(T_torso) @ T_left)
