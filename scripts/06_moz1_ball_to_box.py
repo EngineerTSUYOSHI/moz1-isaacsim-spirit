@@ -244,10 +244,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--usd", type=Path, default=default_usd)
     parser.add_argument("--server", type=str, default="http://127.0.0.1:8000")
     parser.add_argument("--task", type=str, default="pick up the red ball and put it into the blue box")
-    parser.add_argument("--embodiment", type=str, default="moz1")
-    parser.add_argument("--cycles", type=int, default=30)
-    parser.add_argument("--chunk-steps", type=int, default=8)
+    parser.add_argument("--embodiment", type=str, default="Moz1")
+    parser.add_argument("--cycles", type=int, default=25)
+    parser.add_argument("--chunk-steps", type=int, default=20)
     parser.add_argument("--sim-steps-per-action", type=int, default=3)
+    parser.add_argument(
+        "--base-yaw-deg",
+        type=float,
+        default=-90.0,
+        help="Yaw alignment (deg) from robot frame (+X forward) to Spirit model frame (default: -90, matching frankarobot/processing.py)",
+    )
+    parser.add_argument(
+        "--action-gain",
+        type=float,
+        default=1.0,
+        help="Optional multiplier on Spirit XYZ deltas (default: 1.0)",
+    )
+    parser.add_argument(
+        "--use-rot-ik",
+        action="store_true",
+        help="Also constrain wrist orientation in IK (default: position-only IK so elbow bends freely)",
+    )
     parser.add_argument("--save-cam-dir", type=Path, default=Path("outputs/ball_box_cams"))
     parser.add_argument(
         "--table-height",
@@ -677,7 +694,15 @@ def main() -> int:
         # モード B: Spirit v1.8 (VLA) 連携モード
         # ======================================================================
         assert meta is not None
-        delta_space = meta.get("delta_space", "relative")
+        delta_space = meta.get("delta_space", "rotary")
+        gripper_scale = float(meta.get("gripper_scale", 0.12))
+
+        # ロボット座標 (+X 前方) <-> Spirit モデル座標 (Rz(base_yaw_deg)) の変換行列
+        yaw_rad = math.radians(float(args.base_yaw_deg))
+        c_y, s_y = math.cos(yaw_rad), math.sin(yaw_rad)
+        R_robot_to_spirit = np.array([[c_y, -s_y, 0.0], [s_y, c_y, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        R_spirit_to_robot = R_robot_to_spirit.T
+        T_r2s = make_transform(np.zeros(3), R_robot_to_spirit)
 
         # スタート前に両手を机の上（ホーム構え）へ移動
         print("🙌 両手を机の上のホーム構えに移動中...")
@@ -696,6 +721,7 @@ def main() -> int:
                 body_pos_w=cur_pos,
                 body_quat_w=cur_quat,
                 ee_body_id=left_ee_id,
+                ee_pos_override_w=get_grasp_point_w(cur_pos, left_ee_id, left_tip_ids),
                 target_ee_pos_w=left_ready,
             )
             dq_r = solve_arm_dls_ik_step(
@@ -705,6 +731,7 @@ def main() -> int:
                 body_pos_w=cur_pos,
                 body_quat_w=cur_quat,
                 ee_body_id=right_ee_id,
+                ee_pos_override_w=get_grasp_point_w(cur_pos, right_ee_id, right_tip_ids),
                 target_ee_pos_w=right_ready,
             )
             for col, jid in enumerate(left_arm_ids):
@@ -716,17 +743,22 @@ def main() -> int:
             sim.step()
             scene.update(sim.get_physics_dt())
 
-        print(f"▶️ Spirit v1.8 連携開始 ({args.cycles} サイクル, task='{args.task}')")
+        print(
+            f"▶️ Spirit v1.8 連携開始 ({args.cycles} サイクル, delta_space={delta_space}, "
+            f"base_yaw={args.base_yaw_deg}°, rot_ik={args.use_rot_ik}, task='{args.task}')"
+        )
         for cycle in range(args.cycles):
             if not sim.is_running():
                 break
 
             save_h = (args.save_cam_dir / f"head_cycle{cycle:02d}.png") if cycle == 0 else None
+            save_l = (args.save_cam_dir / f"left_cycle{cycle:02d}.png") if cycle == 0 else None
+            save_r = (args.save_cam_dir / f"right_cycle{cycle:02d}.png") if cycle == 0 else None
             head_b64 = _camera_rgb_to_png_b64(head_cam, save_h)
-            left_b64 = _camera_rgb_to_png_b64(left_cam)
-            right_b64 = _camera_rgb_to_png_b64(right_cam)
+            left_b64 = _camera_rgb_to_png_b64(left_cam, save_l)
+            right_b64 = _camera_rgb_to_png_b64(right_cam, save_r)
             if cycle == 0:
-                print(f"📸 頭部カメラ映像を保存しました: {save_h}")
+                print(f"📸 カメラ映像を保存しました: {args.save_cam_dir}/ (head / left / right)")
 
             images_payload: dict[str, str] = {}
             for cam_key in image_sizes:
@@ -745,13 +777,22 @@ def main() -> int:
 
             T_base = make_transform(root_pos, quat_xyzw_to_rotmat(root_quat))
             T_torso = make_transform(b_pos[torso_id], quat_xyzw_to_rotmat(b_quat[torso_id]))
-            T_left = make_transform(b_pos[left_ee_id], quat_xyzw_to_rotmat(b_quat[left_ee_id]))
-            T_right = make_transform(b_pos[right_ee_id], quat_xyzw_to_rotmat(b_quat[right_ee_id]))
+            T_left = make_transform(
+                get_grasp_point_w(b_pos, left_ee_id, left_tip_ids),
+                quat_xyzw_to_rotmat(b_quat[left_ee_id]),
+            )
+            T_right = make_transform(
+                get_grasp_point_w(b_pos, right_ee_id, right_tip_ids),
+                quat_xyzw_to_rotmat(b_quat[right_ee_id]),
+            )
 
+            # ロボット座標 → Spirit モデル座標 (Rz(base_yaw_deg)) へ変換して state を渡す
             state_vec = np.zeros(int(meta["state_dim"]), dtype=np.float32)
-            state_vec[0:6] = transform_to_pose6(invert_transform(T_torso) @ T_left)
-            state_vec[7:13] = transform_to_pose6(invert_transform(T_torso) @ T_right)
-            state_vec[14:20] = transform_to_pose6(invert_transform(T_base) @ T_torso)
+            state_vec[0:6] = transform_to_pose6(T_r2s @ invert_transform(T_torso) @ T_left)
+            state_vec[6] = gripper_scale
+            state_vec[7:13] = transform_to_pose6(T_r2s @ invert_transform(T_torso) @ T_right)
+            state_vec[13] = gripper_scale
+            state_vec[14:20] = transform_to_pose6(T_r2s @ invert_transform(T_base) @ T_torso)
 
             res = http_post_json(
                 f"{args.server}/infer",
@@ -765,24 +806,37 @@ def main() -> int:
             actions = np.asarray(res["actions"], dtype=np.float32)
             n_exec = min(args.chunk_steps, actions.shape[0])
 
-            T_left_ref = T_left.copy()
-            T_right_ref = T_right.copy()
+            # 基準姿勢（サイクル開始時の指先位置）
+            left_ref_pos = T_left[:3, 3].copy()
+            right_ref_pos = T_right[:3, 3].copy()
+            left_ref_rot = T_left[:3, :3].copy()
+            right_ref_rot = T_right[:3, :3].copy()
             R_torso = T_torso[:3, :3]
+
+            # AI がこのチャンクで出そうとしている最大移動量とグリッパー指令をログ表示
+            end_act = actions[n_exec - 1]
+            d_left_robot = (R_spirit_to_robot @ end_act[0:3]) * float(args.action_gain)
+            d_right_robot = (R_spirit_to_robot @ end_act[7:10]) * float(args.action_gain)
 
             for t in range(n_exec):
                 if not sim.is_running():
                     break
                 act = actions[t]
-                if delta_space == "rotary":
-                    left_goal_pos = T_left_ref[:3, 3] + R_torso @ act[0:3]
-                    right_goal_pos = T_right_ref[:3, 3] + R_torso @ act[7:10]
-                    left_goal_rot = R_torso @ rotvec_to_rotmat(act[3:6]) @ R_torso.T @ T_left_ref[:3, :3]
-                    right_goal_rot = R_torso @ rotvec_to_rotmat(act[10:13]) @ R_torso.T @ T_right_ref[:3, :3]
+                d_l_w = R_torso @ (R_spirit_to_robot @ act[0:3]) * float(args.action_gain)
+                d_r_w = R_torso @ (R_spirit_to_robot @ act[7:10]) * float(args.action_gain)
+                left_goal_pos = left_ref_pos + d_l_w
+                right_goal_pos = right_ref_pos + d_r_w
+
+                if args.use_rot_ik:
+                    left_goal_rot = R_torso @ R_spirit_to_robot @ rotvec_to_rotmat(act[3:6]) @ R_robot_to_spirit @ R_torso.T @ left_ref_rot
+                    right_goal_rot = R_torso @ R_spirit_to_robot @ rotvec_to_rotmat(act[10:13]) @ R_robot_to_spirit @ R_torso.T @ right_ref_rot
                 else:
-                    T_left_goal = T_left_ref @ pose6_to_transform(act[0:6])
-                    T_right_goal = T_right_ref @ pose6_to_transform(act[7:13])
-                    left_goal_pos, left_goal_rot = T_left_goal[:3, 3], T_left_goal[:3, :3]
-                    right_goal_pos, right_goal_rot = T_right_goal[:3, 3], T_right_goal[:3, :3]
+                    left_goal_rot = None
+                    right_goal_rot = None
+
+                # Spirit のグリッパー値 (0.0=閉 〜 0.12=全開) を 0..1 に正規化
+                left_open = float(np.clip(act[6] / max(gripper_scale, 1e-4), 0.0, 1.0))
+                right_open = float(np.clip(act[13] / max(gripper_scale, 1e-4), 0.0, 1.0))
 
                 for _ in range(args.sim_steps_per_action):
                     if not sim.is_running():
@@ -798,6 +852,7 @@ def main() -> int:
                         body_pos_w=cur_pos,
                         body_quat_w=cur_quat,
                         ee_body_id=left_ee_id,
+                        ee_pos_override_w=get_grasp_point_w(cur_pos, left_ee_id, left_tip_ids),
                         target_ee_pos_w=left_goal_pos,
                         target_ee_rot_w=left_goal_rot,
                     )
@@ -808,6 +863,7 @@ def main() -> int:
                         body_pos_w=cur_pos,
                         body_quat_w=cur_quat,
                         ee_body_id=right_ee_id,
+                        ee_pos_override_w=get_grasp_point_w(cur_pos, right_ee_id, right_tip_ids),
                         target_ee_pos_w=right_goal_pos,
                         target_ee_rot_w=right_goal_rot,
                     )
@@ -816,8 +872,8 @@ def main() -> int:
                     for col, jid in enumerate(right_arm_ids):
                         q_target[0, jid] = float(cur_q[jid] + dq_r[col])
 
-                    set_gripper(q_target, left_grip_ids, float(act[6]))
-                    set_gripper(q_target, right_grip_ids, float(act[13]))
+                    set_gripper(q_target, left_grip_ids, left_open)
+                    set_gripper(q_target, right_grip_ids, right_open)
 
                     robot.set_joint_position_target(q_target)
                     scene.write_data_to_sim()
@@ -825,12 +881,15 @@ def main() -> int:
                     scene.update(sim.get_physics_dt())
 
             b_now = _to_torch(ball.data.root_pos_w)[0].detach().cpu().numpy()
-            r_now = _to_torch(robot.data.body_pos_w)[0].detach().cpu().numpy()[right_ee_id]
+            cur_end = _to_torch(robot.data.body_pos_w)[0].detach().cpu().numpy()
+            r_now = get_grasp_point_w(cur_end, right_ee_id, right_tip_ids)
+            l_now = get_grasp_point_w(cur_end, left_ee_id, left_tip_ids)
             in_box = is_ball_in_box(b_now, box_center)
             print(
-                f"  [Cycle {cycle + 1:02d}/{args.cycles}] latency={res['latency_ms']}ms | "
-                f"右手→ボール={np.linalg.norm(b_now - r_now) * 100:.1f}cm, "
-                f"ボール→箱={np.linalg.norm(b_now[:2] - box_center[:2]) * 100:.1f}cm"
+                f"  [Cycle {cycle + 1:02d}/{args.cycles}] {res['latency_ms']}ms | "
+                f"AI指示(cm): L={np.round(d_left_robot * 100, 1)} g={end_act[6]:.3f}, "
+                f"R={np.round(d_right_robot * 100, 1)} g={end_act[13]:.3f} | "
+                f"ボール距離: L={np.linalg.norm(b_now - l_now) * 100:.1f}cm, R={np.linalg.norm(b_now - r_now) * 100:.1f}cm"
                 + (" 🎉 箱に入った！" if in_box else ""),
                 flush=True,
             )

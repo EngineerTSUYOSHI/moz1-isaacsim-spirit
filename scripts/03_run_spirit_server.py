@@ -28,11 +28,20 @@ from PIL import Image
 def build_handler(executor):
     cfg = executor.policy.config
     obs_cfg = getattr(cfg, "observation_config", None) or {}
+    action_min = None
+    action_max = None
+    if hasattr(executor.policy, "action_norm"):
+        action_min = executor.policy.action_norm.min.detach().float().cpu().tolist()
+        action_max = executor.policy.action_norm.max.detach().float().cpu().tolist()
     meta = {
         "status": "ok",
         "state_dim": int(cfg.state_dim),
         "action_dim": int(cfg.action_dim),
         "delta_space": obs_cfg.get("delta_space", "relative"),
+        "use_state": bool(getattr(cfg, "use_state", True)),
+        "gripper_scale": 0.12,
+        "action_min": action_min,
+        "action_max": action_max,
         "image_sizes": {k: list(v) for k, v in cfg.image_sizes.items()},
     }
 
